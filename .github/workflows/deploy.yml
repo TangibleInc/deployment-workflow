@@ -1,0 +1,290 @@
+name: Build and Deploy Plugin
+
+on:
+  push:
+    branches:
+      - master
+      - develop
+      - 'feature/**'
+  tags:
+    - '*'
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history for git operations
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.1'
+          tools: composer
+
+      - name: Extract plugin metadata
+        id: metadata
+        run: |
+          # Extract from package.json if it exists
+          if [ -f "package.json" ]; then
+            DEPLOY_TARGET=$(php -r "\$p = @json_decode(file_get_contents('package.json'), true); echo @\$p['deployTarget'] ?? '';")
+            PRODUCT_ID=$(php -r "\$p = @json_decode(file_get_contents('package.json'), true); echo @\$p['productId'] ?? '';")
+            
+            echo "deploy_target=$DEPLOY_TARGET" >> $GITHUB_OUTPUT
+            echo "product_id=$PRODUCT_ID" >> $GITHUB_OUTPUT
+          fi
+          
+          # Extract plugin title and version from main PHP file
+          REPO_NAME="${{ github.event.repository.name }}"
+          if [ -f "${REPO_NAME}.php" ]; then
+            PLUGIN_TITLE=$(php -r "\$c = @file_get_contents('${REPO_NAME}.php'); \$parts = explode('Plugin Name: ', \$c); if (@\$parts[1]) { \$parts = explode(\"\n\", \$parts[1]); echo trim(@\$parts[0]); }")
+            PLUGIN_VERSION=$(php -r "\$c = @file_get_contents('${REPO_NAME}.php'); \$parts = explode('Version: ', \$c); if (@\$parts[1]) { \$parts = explode(\"\n\", \$parts[1]); echo trim(@\$parts[0]); }")
+            
+            echo "plugin_title=$PLUGIN_TITLE" >> $GITHUB_OUTPUT
+            echo "plugin_version=$PLUGIN_VERSION" >> $GITHUB_OUTPUT
+          fi
+          
+          echo "Plugin: $PLUGIN_TITLE"
+          echo "Version: $PLUGIN_VERSION"
+          echo "Deploy Target: $DEPLOY_TARGET"
+          echo "Product ID: $PRODUCT_ID"
+
+      - name: Extract changelog (tags only)
+        id: changelog
+        if: github.ref_type == 'tag'
+        run: |
+          if [ -f "readme.txt" ]; then
+            CHANGELOG=$(php -r "\$c = @file_get_contents('readme.txt'); \$parts = explode(\"== Changelog ==\n\", \$c); \$parts = explode(\"\n==\", @\$parts[1]); echo json_encode(@\$parts[0]);")
+            echo "changelog=$CHANGELOG" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Setup SSH for private repositories
+        if: env.TANGIBLE_PIPELINE_SSH_KEY != ''
+        env:
+          TANGIBLE_PIPELINE_SSH_KEY: ${{ secrets.TANGIBLE_PIPELINE_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$TANGIBLE_PIPELINE_SSH_KEY" | base64 --decode > ~/.ssh/id_tangible_pipeline_rsa
+          chmod 600 ~/.ssh/id_tangible_pipeline_rsa
+          cat >> ~/.ssh/config <<EOF
+          Host github.com
+            IdentityFile ~/.ssh/id_tangible_pipeline_rsa
+            IdentitiesOnly yes
+            StrictHostKeyChecking no
+          EOF
+
+      - name: Install Composer dependencies
+        if: hashFiles('composer.json') != ''
+        run: composer install --no-dev --optimize-autoloader
+
+      - name: Determine archive name
+        id: archive_name
+        run: |
+          REPO_NAME="${{ github.event.repository.name }}"
+          
+          if [ "${{ github.ref_type }}" == "tag" ]; then
+            # Tag: repo-name-1.0.0.zip
+            TAG_NAME="${{ github.ref_name }}"
+            ZIP_NAME="${REPO_NAME}-${TAG_NAME}.zip"
+            echo "zip_name=$ZIP_NAME" >> $GITHUB_OUTPUT
+          else
+            # Branch: repo-name-latest.zip or repo-name-develop-latest.zip
+            BRANCH_NAME="${{ github.ref_name }}"
+            if [ "$BRANCH_NAME" == "master" ]; then
+              ZIP_NAME="${REPO_NAME}-latest.zip"
+            else
+              # Sanitize branch name for filename
+              SAFE_BRANCH=$(echo "$BRANCH_NAME" | sed 's/[^0-9A-Za-z.]/-/g')
+              ZIP_NAME="${REPO_NAME}-${SAFE_BRANCH}-latest.zip"
+            fi
+            echo "zip_name=$ZIP_NAME" >> $GITHUB_OUTPUT
+          fi
+          
+          echo "Archive name: $ZIP_NAME"
+
+      - name: Create plugin archive with git
+        run: |
+          REPO_NAME="${{ github.event.repository.name }}"
+          ZIP_NAME="${{ steps.archive_name.outputs.zip_name }}"
+          
+          # Temporarily stage vendor folder if it exists
+          if [ -d vendor ]; then
+            echo "Staging vendor folder for archive"
+            git add -f vendor/
+          fi
+          
+          # Create archive using git (respects .gitattributes)
+          echo "Creating archive: $ZIP_NAME"
+          git archive --format=zip --prefix="${REPO_NAME}/" -o "$ZIP_NAME" HEAD
+          
+          # Clean up - unstage vendor
+          if [ -d vendor ]; then
+            git reset HEAD vendor/
+          fi
+          
+          echo "Created archive: $ZIP_NAME"
+          ls -lh "$ZIP_NAME"
+
+      - name: Generate deploy metadata
+        id: deploy_meta
+        run: |
+          REPO_NAME="${{ github.event.repository.name }}"
+          ZIP_NAME="${{ steps.archive_name.outputs.zip_name }}"
+          TIMESTAMP=$(date -u "+%Y-%m-%d %H:%M:%S")
+          
+          # Start building JSON
+          cat > deploy-meta.json <<EOF
+          {
+            "activity": "git",
+            "timestamp": "$TIMESTAMP",
+            "name": "$REPO_NAME",
+            "src": "github",
+            "download": "$ZIP_NAME"
+          EOF
+          
+          # Add type-specific metadata
+          if [ "${{ github.ref_type }}" == "tag" ]; then
+            cat >> deploy-meta.json <<EOF
+          ,
+            "type": "tag",
+            "tag": "${{ github.ref_name }}"
+          EOF
+            
+            # Deploy path for tags
+            DEPLOY_PATH="${{ steps.metadata.outputs.deploy_target }}"
+            if [ -z "$DEPLOY_PATH" ]; then
+              DEPLOY_PATH="plugins/${REPO_NAME}"
+            fi
+            
+            # Handle tag prefixes (e.g., mu-0.0.1)
+            TAG_PREFIX="${{ github.ref_name }}"
+            TAG_PREFIX="${TAG_PREFIX%-*}"
+            if [ "$TAG_PREFIX" != "${{ github.ref_name }}" ]; then
+              DEPLOY_PATH="${DEPLOY_PATH}-${TAG_PREFIX}"
+            fi
+            
+            echo ",\"deployPath\": \"$DEPLOY_PATH\"" >> deploy-meta.json
+          else
+            cat >> deploy-meta.json <<EOF
+          ,
+            "type": "commit",
+            "branch": "${{ github.ref_name }}",
+            "commit": "${{ github.sha }}",
+            "author": "${{ github.actor }}",
+            "message": $(echo '${{ github.event.head_commit.message }}' | jq -Rs .)
+          EOF
+            
+            # Deploy path for branches
+            DEPLOY_PATH="${{ steps.metadata.outputs.deploy_target }}"
+            if [ -z "$DEPLOY_PATH" ]; then
+              DEPLOY_PATH="plugins/${REPO_NAME}"
+            fi
+            DEPLOY_PATH="branches/${DEPLOY_PATH}/${{ github.ref_name }}"
+            
+            echo ",\"deployPath\": \"$DEPLOY_PATH\"" >> deploy-meta.json
+          fi
+          
+          # Add optional metadata
+          if [ -n "${{ steps.metadata.outputs.product_id }}" ]; then
+            echo ",\"productId\": \"${{ steps.metadata.outputs.product_id }}\"" >> deploy-meta.json
+          fi
+          
+          if [ -n "${{ steps.metadata.outputs.plugin_version }}" ]; then
+            echo ",\"version\": \"${{ steps.metadata.outputs.plugin_version }}\"" >> deploy-meta.json
+          fi
+          
+          if [ -n "${{ steps.metadata.outputs.plugin_title }}" ]; then
+            echo ",\"title\": \"${{ steps.metadata.outputs.plugin_title }}\"" >> deploy-meta.json
+          fi
+          
+          if [ -n "${{ steps.changelog.outputs.changelog }}" ]; then
+            echo ",\"changelog\": ${{ steps.changelog.outputs.changelog }}" >> deploy-meta.json
+          fi
+          
+          # Close JSON
+          echo "}" >> deploy-meta.json
+          
+          echo "Deploy metadata:"
+          cat deploy-meta.json
+          
+          # Save deploy path for later steps
+          DEPLOY_PATH=$(jq -r '.deployPath // ""' deploy-meta.json)
+          echo "deploy_path=$DEPLOY_PATH" >> $GITHUB_OUTPUT
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.archive_name.outputs.zip_name }}
+          path: ${{ steps.archive_name.outputs.zip_name }}
+
+      - name: Create GitHub Release (tags only)
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v1
+        with:
+          files: ${{ steps.archive_name.outputs.zip_name }}
+          generate_release_notes: true
+          body: |
+            ${{ steps.metadata.outputs.plugin_title }} version ${{ steps.metadata.outputs.plugin_version }}
+            
+            Download: [${{ steps.archive_name.outputs.zip_name }}](${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}/${{ steps.archive_name.outputs.zip_name }})
+
+      - name: Deploy to asset library
+        if: env.CITI_DEPLOY_SSH_KEY != '' && steps.deploy_meta.outputs.deploy_path != ''
+        env:
+          CITI_DEPLOY_SSH_KEY: ${{ secrets.CITI_DEPLOY_SSH_KEY }}
+          CITI_DEPLOY_SERVER: ${{ secrets.CITI_DEPLOY_SERVER }}
+          CITI_DEPLOY_USER: ${{ secrets.CITI_DEPLOY_USER }}
+        run: |
+          REPO_NAME="${{ github.event.repository.name }}"
+          ZIP_NAME="${{ steps.archive_name.outputs.zip_name }}"
+          DEPLOY_PATH="${{ steps.deploy_meta.outputs.deploy_path }}"
+          
+          # Setup SSH
+          mkdir -p ~/.ssh
+          echo "$CITI_DEPLOY_SSH_KEY" | base64 --decode > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          cat >> ~/.ssh/config <<EOF
+          Host $CITI_DEPLOY_SERVER
+            IdentityFile ~/.ssh/id_rsa
+            IdentitiesOnly yes
+            StrictHostKeyChecking no
+          EOF
+          
+          DEPLOY_TARGET="${CITI_DEPLOY_USER}@${CITI_DEPLOY_SERVER}:lib"
+          
+          echo "Deploying to ${DEPLOY_TARGET}/${DEPLOY_PATH}"
+          
+          # Create folder structure
+          mkdir -p "lib/${DEPLOY_PATH}"
+          rsync -vrltz lib/ "${DEPLOY_TARGET}"
+          
+          # Copy repo with metadata
+          cp -r "${REPO_NAME}" temp-deploy
+          cp deploy-meta.json "temp-deploy/deploy-meta.json"
+          
+          # Sync to remote
+          rsync -vrltz --delete \
+            --exclude=".git" \
+            --exclude="node_modules" \
+            temp-deploy/ "${DEPLOY_TARGET}/${DEPLOY_PATH}"
+          
+          # Deploy ZIP to static folder (tags only)
+          if [ "${{ github.ref_type }}" == "tag" ] && [ -n "${{ steps.metadata.outputs.product_id }}" ]; then
+            echo "Deploying ZIP to lib/static"
+            scp "$ZIP_NAME" "${DEPLOY_TARGET}/static/"
+          fi
+          
+          # Cleanup
+          rm -rf temp-deploy
+
+      - name: Send metadata to log system
+        if: always()
+        run: |
+          curl --header "Content-Type: application/json" \
+               --request POST \
+               --data @deploy-meta.json \
+               https://log.tangible.one || true
+          echo "Metadata sent to log system"

@@ -1,0 +1,50 @@
+# Tangible Plugin Deployment - Archive Exclusions
+# Copy this to your plugin repository as .gitattributes
+
+# Git/GitHub files
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/.git export-ignore
+/.github export-ignore
+
+# Editor config
+/.editorconfig export-ignore
+/.babelrc export-ignore
+/.eslintrc* export-ignore
+/.prettierrc* export-ignore
+
+# Development documentation
+/README.md export-ignore
+/CONTRIBUTING.md export-ignore
+/docs-dev export-ignore
+/tests export-ignore
+
+# Node/npm
+/node_modules export-ignore
+/package.json export-ignore
+/package-lock.json export-ignore
+/yarn.lock export-ignore
+
+# Build tools
+/webpack.config.js export-ignore
+/gulpfile.js export-ignore
+/Gruntfile.js export-ignore
+
+# PHP development (optional - remove if you need these in production)
+/composer.json export-ignore
+/composer.lock export-ignore
+/phpcs.xml export-ignore
+/phpunit.xml export-ignore
+
+# Tangible-specific
+/vendor/tangible/builder export-ignore
+
+# Development files
+*.sass-cache export-ignore
+*.log export-ignore
+/_* export-ignore
+
+# CI/CD
+/.travis.yml export-ignore
+/.gitlab-ci.yml export-ignore
+/bitbucket-pipelines.yml export-ignore
